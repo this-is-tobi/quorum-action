@@ -1,0 +1,6 @@
+# quorum.pin: the quorum release this commit of quorum-action runs, and the SHA-256 of each binary.
+# renovate: datasource=github-release-attachments depName=this-is-tobi/quorum
+linux-x64 0.20.0 73a6639b34d339c374a18d6e0a080fef2e7e0088315e881662abfb1e3e072f8f
+linux-arm64 0.20.0 ac57a2ce99cdd6355155da7913f1217d9b5aedac72ce176d0dddcf5d64985cf9
+darwin-x64 0.20.0 a7c663749429f04da426b7e2c330a5c3016310dba3cbe76c21e16a355d44eeb0
+darwin-arm64 0.20.0 7f2c9d653ad2bbe9a8fb351095dee4cea4338a8537504c3b7f624ce4d3d7b2b8
