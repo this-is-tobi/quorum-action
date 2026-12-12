@@ -1,0 +1,4 @@
+[install]
+# Only resolve package versions published at least 3 days ago.
+# Versions already in bun.lock are untouched, so frozen installs are unaffected.
+minimumReleaseAge = 259200
