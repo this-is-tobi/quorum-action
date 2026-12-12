@@ -1,0 +1,29 @@
+name: quorum-action setup
+description: Install the quorum release this commit of quorum-action pins, checked by its SHA-256
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  quorum-version:
+    description: The quorum release to install, three numbers separated by dots, such as 0.21.0. Empty installs the release this commit pins, checked by its SHA-256; any other release is checked by its build attestation, which needs the GitHub CLI.
+    required: false
+    default: ""
+
+outputs:
+  quorum-version:
+    description: The quorum release that was installed.
+    value: ${{ steps.install.outputs.quorum-version }}
+  target:
+    description: The target of the installed binary, linux-x64, linux-arm64, darwin-x64 or darwin-arm64.
+    value: ${{ steps.install.outputs.target }}
+
+runs:
+  using: composite
+  steps:
+  - id: install
+    shell: bash
+    env:
+      INPUT_QUORUM_VERSION: ${{ inputs.quorum-version }}
+      GH_TOKEN: ${{ github.token }}
+    run: '"$GITHUB_ACTION_PATH/scripts/install.sh"'
