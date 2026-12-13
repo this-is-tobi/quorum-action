@@ -21,10 +21,10 @@ function stepUsing(job: any, uses: string): any {
   return job.steps.find((step: any) => step.uses === uses)
 }
 
-/** Every `uses:` of the file, with the comment that trails it. */
-function usesOfTheFile(): { value: string, comment?: string }[] {
+/** Every `uses:` of a workflow file, with the comment that trails it. */
+function usesOfTheFile(source = document): { value: string, comment?: string }[] {
   const found: { value: string, comment?: string }[] = []
-  visit(document, {
+  visit(source, {
     Pair(_key, pair) {
       if (isScalar(pair.key) && pair.key.value === 'uses' && isScalar(pair.value)) {
         found.push({
@@ -328,5 +328,308 @@ describe('the reusable workflow review.yml', () => {
     it('has the two jobs, review and post, and no others', () => {
       expect(Object.keys(workflow.jobs)).toEqual(['review', 'post'])
     })
+  })
+})
+
+const SELF_REPOSITORY = ' zizmor: ignore[self-repository]'
+const SETUP_BUN = 'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6'
+const CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+/** The jobs of tests.yml that run on a pull request of this repository alone (carry 4, which amends PFA-10). */
+const OWN_PULL_REQUEST = 'github.event_name == \'pull_request\' && github.event.pull_request.head.repo.full_name == github.repository'
+
+function readWorkflow(name: string): { text: string, workflow: any, document: ReturnType<typeof parseDocument> } {
+  const text = readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8')
+  return {
+    text,
+    workflow: parse(text),
+    document: parseDocument(text),
+  }
+}
+
+/** Every step of every job of a workflow, with the name of its job. */
+function stepsOf(workflow: any): { job: string, step: any }[] {
+  return Object.entries<any>(workflow.jobs).flatMap(([job, { steps = [] }]) => steps.map((step: any) => ({ job, step })))
+}
+
+function expectEveryUsesIsPinnedOrOwn(source: ReturnType<typeof parseDocument>, own: string[]): void {
+  for (const { value, comment } of usesOfTheFile(source)) {
+    if (value === '.' || value.startsWith('./')) {
+      expect(own, `${value} is one of the local uses`).toContain(value)
+      expect(comment, `${value} carries zizmor's ignore`).toBe(SELF_REPOSITORY)
+    } else if (value.startsWith('this-is-tobi/github-workflows/')) {
+      expect(value, 'the catalog by its major tag').toMatch(/^this-is-tobi\/github-workflows\/\.github\/workflows\/[\w-]+\.yml@v0$/)
+    } else {
+      expect(value, 'a pinned action').toMatch(/^[\w.-]+\/[\w.-]+(?:\/[\w./-]+)?@[0-9a-f]{40}$/)
+      expect(comment, `${value}'s version comment`).toMatch(/^ v\d+(?:\.\d+)*$/)
+    }
+  }
+}
+
+describe('the Action\'s own CI, ci.yml', () => {
+  const { workflow: ci, document: source } = readWorkflow('ci.yml')
+
+  it('runs on a pull request, opened, updated, reopened or ready, and by hand, with no permission at the top', () => {
+    expect(ci.on.pull_request.types).toEqual([
+      'opened',
+      'synchronize',
+      'reopened',
+      'ready_for_review',
+    ])
+    expect(Object.keys(ci.on)).toEqual(['pull_request', 'workflow_dispatch'])
+    expect(ci.permissions).toEqual({})
+  })
+
+  it('has the jobs of Decision 19 but quorum-pin, which Task 13 adds, with the gate last', () => {
+    expect(Object.keys(ci.jobs)).toEqual([
+      'expose-vars',
+      'lint-js',
+      'lint-actions',
+      'scan-zizmor',
+      'lint-commits',
+      'shellcheck',
+      'unit',
+      'tests',
+      'all-jobs-passed',
+    ])
+  })
+
+  it('skips a draft, as the docpress-action does, and every other job waits for that job', () => {
+    expect(ci.jobs['expose-vars'].if).toBe('${{ !github.event.pull_request.draft }}')
+    for (const [name, job] of Object.entries<any>(ci.jobs)) {
+      if (name !== 'expose-vars') {
+        expect(job.needs, name).toContain('expose-vars')
+      }
+    }
+  })
+
+  it('grants each job what the job or the workflow it calls reads, and nothing is written', () => {
+    for (const [name, job] of Object.entries<any>(ci.jobs)) {
+      const expected = name === 'all-jobs-passed'
+        ? undefined
+        : name === 'tests'
+          ? { actions: 'read', contents: 'read' }
+          : { contents: 'read' }
+      expect(job.permissions, name).toEqual(expected)
+    }
+  })
+
+  it('makes the gate wait for every other job, and run whatever they came to', () => {
+    const gate = ci.jobs['all-jobs-passed']
+    expect(gate.if).toBe('${{ always() }}')
+    expect(gate.needs).toEqual(Object.keys(ci.jobs).filter(name => name !== 'all-jobs-passed'))
+    expect(gate.uses).toBe('this-is-tobi/github-workflows/.github/workflows/check-jobs.yml@v0')
+    expect(gate.with).toEqual({ NEEDS: '${{ toJson(needs) }}' })
+  })
+
+  it('runs the unit tests with the Bun of mise.toml, from a frozen lockfile', () => {
+    const steps = ci.jobs.unit.steps
+    expect(steps.find((step: any) => step.uses?.startsWith('oven-sh/setup-bun@'))).toMatchObject({
+      uses: SETUP_BUN,
+      with: { 'bun-version': '${{ needs.expose-vars.outputs.BUN_VERSION }}' },
+    })
+    expect(steps.map((step: any) => step.run).filter(Boolean)).toEqual(['bun install --frozen-lockfile', 'bun test'])
+    expect(ci.jobs['expose-vars'].outputs.BUN_VERSION).toBe('${{ steps.versions.outputs.BUN_VERSION }}')
+  })
+
+  it('calls tests.yml by its local form, with the Bun version', () => {
+    expect(ci.jobs.tests.uses).toBe('./.github/workflows/tests.yml')
+    expect(ci.jobs.tests.with).toEqual({ 'bun-version': '${{ needs.expose-vars.outputs.BUN_VERSION }}' })
+    expect(existsSync(new URL('../.github/workflows/tests.yml', import.meta.url))).toBe(true)
+  })
+
+  it('pins each action by a commit, calls the catalog by @v0, and marks its one local use', () => {
+    expectEveryUsesIsPinnedOrOwn(source, ['./.github/workflows/tests.yml'])
+    expect(usesOfTheFile(source).map(({ value }) => value)).toContain('./.github/workflows/tests.yml')
+  })
+
+  it('lets every checkout keep no credential', () => {
+    for (const { job, step } of stepsOf(ci).filter(({ step }) => step.uses === CHECKOUT)) {
+      expect(step.with['persist-credentials'], job).toBe(false)
+    }
+  })
+})
+
+describe('the Action\'s own tests, tests.yml', () => {
+  const { text, workflow: tests, document: source } = readWorkflow('tests.yml')
+  const own = ['./', './post', './.action-under-test/review']
+  const postSteps = stepsOf(tests).filter(({ step }) => step.uses === './post')
+  const ownPullRequestJobs = [
+    'review',
+    'review-skips',
+    'post',
+    'post-refusals',
+  ]
+
+  it('is called, with the Bun version, and grants nothing at the top', () => {
+    expect(Object.keys(tests.on)).toEqual(['workflow_call'])
+    expect(tests.on.workflow_call.inputs['bun-version']).toMatchObject({ type: 'string', required: true })
+    expect(tests.permissions).toEqual({})
+  })
+
+  it('has the jobs of Decision 19 but workflow-skip and the self-test, which are not its jobs yet', () => {
+    expect(Object.keys(tests.jobs)).toEqual([
+      'setup',
+      'setup-tampered',
+      'setup-attested',
+      'review',
+      'review-skips',
+      'post',
+      'post-refusals',
+    ])
+  })
+
+  it('writes nothing: no job holds a write permission, and pull-requests: write comes with the self-test', () => {
+    for (const [name, job] of Object.entries<any>(tests.jobs)) {
+      expect(holdsAWritePermission(job), name).toBe(false)
+      expect(job.permissions.contents, name).toBe('read')
+    }
+    expect(tests.jobs.post.permissions).toEqual({ actions: 'read', contents: 'read' })
+  })
+
+  it('runs setup on the four runners, each with the target it installs', () => {
+    expect(tests.jobs.setup.strategy.matrix.include).toEqual([
+      { os: 'ubuntu-latest', target: 'linux-x64' },
+      { os: 'ubuntu-24.04-arm', target: 'linux-arm64' },
+      { os: 'macos-latest', target: 'darwin-arm64' },
+      { os: 'macos-15-intel', target: 'darwin-x64' },
+    ])
+    expect(tests.jobs.setup.strategy['fail-fast']).toBe(false)
+  })
+
+  it('zeroes the linux-x64 digest of the pin, runs setup with continue-on-error, and fails unless that step failed', () => {
+    const [, zero, install, judge] = tests.jobs['setup-tampered'].steps
+    expect(zero.run).toContain('linux-x64')
+    expect(install).toMatchObject({ id: 'tampered', uses: './', 'continue-on-error': true })
+    expect(judge.env.OUTCOME).toBe('${{ steps.tampered.outcome }}')
+    expect(judge.run).toContain('test "$OUTCOME" = failure')
+  })
+
+  it('checks 0.19.0 by its attestation, a release the pin never holds, with contents: read alone (check 6)', () => {
+    const job = tests.jobs['setup-attested']
+    expect(job.permissions).toEqual({ contents: 'read' })
+    expect(stepUsing(job, './').with).toEqual({ 'quorum-version': '0.19.0' })
+    expect(JSON.stringify(job)).toContain('its attestation verified')
+    expect(readFileSync(new URL('../quorum.pin', import.meta.url), 'utf8')).not.toMatch(/ 0\.19\.0 /)
+  })
+
+  it('runs the four jobs that need a pull request on a pull request of this repository alone', () => {
+    for (const name of ownPullRequestJobs) {
+      expect(tests.jobs[name].if, name).toBe(`\${{ ${OWN_PULL_REQUEST} }}`)
+    }
+    for (const name of ['setup', 'setup-tampered', 'setup-attested']) {
+      expect(tests.jobs[name].if, name).toBeUndefined()
+    }
+  })
+
+  it('reviews the head from .action-under-test with the base at the root, against the fake provider, and keeps the result id', () => {
+    const job = tests.jobs.review
+    const [base, head] = job.steps
+    expect(base.with).toEqual({ ref: '${{ github.event.pull_request.base.sha }}', 'fetch-depth': 0, 'persist-credentials': false })
+    expect(head.with).toEqual({ ref: '${{ github.event.pull_request.head.sha }}', path: '.action-under-test', 'persist-credentials': false })
+    expect(stepUsing(job, './.action-under-test/review').with).toEqual({
+      'base-url': '${{ steps.provider.outputs.base-url }}',
+      model: 'test-model',
+      'context-tokens': '1000000',
+      keyless: true,
+    })
+    expect(job.outputs).toEqual({ 'result-id': '${{ steps.review.outputs.result-id }}' })
+    expect(JSON.stringify(job)).toContain('fake-provider.ts --port-file')
+  })
+
+  it('judges each skip and refusal of the review by its own step, none of them given a key', () => {
+    const job = tests.jobs['review-skips']
+    const reviews = job.steps.filter((step: any) => step.uses === './.action-under-test/review')
+    expect(reviews.map((step: any) => step.id)).toEqual(['no-key', 'on-no-key-fail', 'head-checked-out'])
+    expect(reviews.map((step: any) => step['continue-on-error'])).toEqual([true, true, true])
+    expect(reviews.map((step: any) => step.with)).toEqual([
+      undefined,
+      { 'on-no-key': 'fail' },
+      undefined,
+    ])
+    expect(JSON.stringify(job)).not.toMatch(/api-key|keyless|secrets/)
+    const judge = job.steps.at(-1)
+    expect(judge.env).toEqual({
+      NO_KEY_OUTCOME: '${{ steps.no-key.outputs.outcome }}',
+      ON_NO_KEY_FAIL: '${{ steps.on-no-key-fail.outcome }}',
+      HEAD_CHECKED_OUT: '${{ steps.head-checked-out.outcome }}',
+    })
+    expect(judge.run).toContain('"$NO_KEY_OUTCOME" skipped')
+    expect(judge.run).toContain('quorum-action/bin/quorum')
+  })
+
+  it('passes code-scanning: "false" in every use of the post action, which holds no security-events: write (PFA-2)', () => {
+    expect(postSteps.map(({ job }) => job)).toEqual([
+      'post',
+      'post',
+      'post-refusals',
+      'post-refusals',
+    ])
+    for (const { job, step } of postSteps) {
+      expect(step.with['code-scanning'], job).toBe('false')
+      expect(step.with['github-token'], job).toBe('test-token')
+      expect(step.with['api-url'], job).toMatch(/^\$\{\{ steps\.\w+\.outputs\.api-url \}\}$/)
+    }
+  })
+
+  it('posts the review\'s result twice, and reads the requests of each post back', () => {
+    const job = tests.jobs.post
+    expect(job.needs).toBe('review')
+    expect(postSteps.filter(({ job }) => job === 'post').map(({ step }) => step.with['result-id'])).toEqual([
+      '${{ needs.review.outputs.result-id }}',
+      '${{ needs.review.outputs.result-id }}',
+    ])
+    const [first, second] = job.steps.filter((step: any) => step.run?.includes('expect-requests.ts'))
+    expect(first.run).toContain('"POST $issue/comments"')
+    expect(first.run).not.toContain('PATCH')
+    expect(second.run).toContain('"PATCH /repos/$REPOSITORY/issues/comments/*"')
+    expect(`${first.run}${second.run}`).not.toContain('reviews')
+  })
+
+  it('puts the model key on the refusing step alone, and keeps the closed pull request\'s post a step of its own', () => {
+    const job = tests.jobs['post-refusals']
+    expect(job.env).toBeUndefined()
+    const keyed = stepsOf(tests).filter(({ step }) => step.env?.OPENAI_API_KEY !== undefined)
+    expect(keyed.map(({ job, step }) => [job, step.id])).toEqual([
+      ['post-refusals', 'refused'],
+    ])
+    expect(keyed[0]!.step).toMatchObject({
+      uses: './post',
+      'continue-on-error': true,
+      env: { OPENAI_API_KEY: 'test-key' },
+    })
+    const [refusing, closed] = postSteps.filter(({ job }) => job === 'post-refusals').map(({ step }) => step)
+    expect(closed.env).toBeUndefined()
+    expect(closed['continue-on-error']).toBeUndefined()
+    expect(refusing.with['api-url']).not.toBe(closed.with['api-url'])
+    expect(JSON.stringify(job.steps)).toContain('quorum post holds no model key')
+    expect(JSON.stringify(job.steps)).toContain('--state closed')
+  })
+
+  it('names no secret and no expression inside a script', () => {
+    expect(mentionsOfSecrets(tests)).toEqual([])
+    for (const { job, step } of stepsOf(tests)) {
+      expect(step.run ?? '', job).not.toContain('${{')
+    }
+    expect(text).not.toContain('secrets.')
+  })
+
+  it('pins each action by a commit, and marks each local use, the three paths it runs', () => {
+    expectEveryUsesIsPinnedOrOwn(source, own)
+    for (const value of usesOfTheFile(source).map(({ value }) => value).filter(value => value.startsWith('./'))) {
+      expect(own).toContain(value)
+    }
+    expect(existsSync(new URL('../review/action.yml', import.meta.url))).toBe(true)
+    expect(existsSync(new URL('../post/action.yml', import.meta.url))).toBe(true)
+  })
+
+  it('keeps no credential in any checkout, and installs Bun with the version it is given', () => {
+    for (const { job, step } of stepsOf(tests).filter(({ step }) => step.uses === CHECKOUT)) {
+      expect(step.with['persist-credentials'], job).toBe(false)
+    }
+    const bun = stepsOf(tests).filter(({ step }) => step.uses === SETUP_BUN)
+    expect(bun.map(({ job }) => job)).toEqual(['review', 'post', 'post-refusals'])
+    for (const { step } of bun) {
+      expect(step.with).toEqual({ 'bun-version': '${{ inputs.bun-version }}' })
+    }
   })
 })

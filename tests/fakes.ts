@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const TARGETS = [
   'linux-x64',
@@ -354,5 +355,50 @@ exit 2
     githubOutput: () => read(files.output),
     stepSummary: () => read(files.summary),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  }
+}
+
+export interface RunningFake {
+  port: number
+  stop: () => Promise<void>
+}
+
+/** Starts `bun tests/<script> <args> --port-file <portFile>` as CI does, and waits for the port it writes there. */
+export async function startFake(script: string, args: string[], portFile: string): Promise<RunningFake> {
+  const child = Bun.spawn([
+    process.execPath,
+    fileURLToPath(new URL(script, import.meta.url)),
+    ...args,
+    '--port-file',
+    portFile,
+  ], { stdout: 'ignore', stderr: 'pipe' })
+  const stop = async (): Promise<void> => {
+    child.kill()
+    await child.exited
+  }
+  for (let waited = 0; waited < 10_000; waited += 25) {
+    if (existsSync(portFile)) {
+      return {
+        port: Number(readFileSync(portFile, 'utf8')),
+        stop,
+      }
+    }
+    await Bun.sleep(25)
+  }
+  await stop()
+  throw new Error(`${script} wrote no port file: ${await new Response(child.stderr).text()}`)
+}
+
+/** Runs `bun tests/<script> <args>` to its end. */
+export function runScript(script: string, args: string[]): RunResult {
+  const result = spawnSync(process.execPath, [
+    fileURLToPath(new URL(script, import.meta.url)),
+    ...args,
+  ], { encoding: 'utf8' })
+  return {
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    pid: result.pid,
   }
 }

@@ -1,0 +1,371 @@
+# The actions of this repository, run on the event of the pull request that changes them, against a fake provider and a
+# fake GitHub on 127.0.0.1 (tests/fake-provider.ts, tests/fake-github.ts): no model is called, and nothing is posted on GitHub.
+#
+# Every `uses:` of one of this repository's own actions keeps the local form `./`, with `# zizmor: ignore[self-repository]` on
+# its line: `setup-tampered` edits the checked-out pin, which `$/` would not see; the review runs the head's actions from
+# `./.action-under-test`, a path `$/` cannot name; and the other lines follow them.
+#
+# `review`, `review-skips`, `post` and `post-refusals` run on a pull request of this repository alone: the review action skips
+# every other event and every fork, so that its outcome would be `skipped` and the post would have no result to post.
+name: Tests
+
+on:
+  workflow_call:
+    inputs:
+      bun-version:
+        description: The Bun version the jobs that run a fake install, read from mise.toml by ci.yml.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  # setup on each runner: the pinned quorum, checked by its SHA-256, runs
+  setup:
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          target: linux-x64
+        - os: ubuntu-24.04-arm
+          target: linux-arm64
+        - os: macos-latest
+          target: darwin-arm64
+        - os: macos-15-intel
+          target: darwin-x64
+    steps:
+    - name: Checks-out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install the pinned quorum
+      id: setup
+      uses: ./ # zizmor: ignore[self-repository]
+
+    - name: Check the version and the target that were installed
+      env:
+        INSTALLED_VERSION: ${{ steps.setup.outputs.quorum-version }}
+        INSTALLED_TARGET: ${{ steps.setup.outputs.target }}
+        EXPECTED_TARGET: ${{ matrix.target }}
+      run: |-
+        test "$(quorum --version)" = "quorum $INSTALLED_VERSION"
+        test "$INSTALLED_TARGET" = "$EXPECTED_TARGET"
+
+  # setup with a digest that is wrong: it must refuse, and install nothing
+  setup-tampered:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Checks-out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Zero the pin's linux-x64 digest
+      run: |-
+        zeros=$(printf '%064d' 0)
+        sed -i -E "s/^(linux-x64 [0-9.]+ )[0-9a-f]{64}\$/\1$zeros/" quorum.pin
+        grep -Eq '^linux-x64 [0-9.]+ 0{64}$' quorum.pin
+
+    - name: Install the pinned quorum, which the tampered pin must refuse
+      id: tampered
+      uses: ./ # zizmor: ignore[self-repository]
+      continue-on-error: true
+
+    - name: Check that the install was refused
+      env:
+        OUTCOME: ${{ steps.tampered.outcome }}
+      run: |-
+        test "$OUTCOME" = failure
+        test ! -e "$RUNNER_TEMP/quorum-action/bin/quorum"
+
+  # check 6: a `contents: read` token verifies a release the pin does not hold, by its attestation. The pin never holds 0.19.0
+  # (it names 0.20.0, then 0.21.0), which has an attestation: with the pin's own release, install.sh checks the SHA-256 and
+  # no attestation, and the job would be green all the same.
+  setup-attested:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Checks-out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install an unpinned quorum
+      id: attested
+      uses: ./ # zizmor: ignore[self-repository]
+      with:
+        quorum-version: 0.19.0
+
+    # A step's summary is read by no later step, so install.sh runs once more with its summary in a file of this one
+    - name: Check that its attestation was verified
+      env:
+        INSTALLED_VERSION: ${{ steps.attested.outputs.quorum-version }}
+        INPUT_QUORUM_VERSION: 0.19.0
+        GH_TOKEN: ${{ github.token }}
+      run: |-
+        test "$INSTALLED_VERSION" = 0.19.0
+        if grep -q ' 0\.19\.0 ' quorum.pin; then
+          echo '::error::quorum.pin holds 0.19.0, so install.sh took the digest path and checked no attestation' >&2
+          exit 1
+        fi
+        GITHUB_STEP_SUMMARY="$RUNNER_TEMP/attested-summary.md" scripts/install.sh
+        grep -F 'its attestation verified' "$RUNNER_TEMP/attested-summary.md"
+
+  # the review action: the base at the root, the head in .action-under-test, the model a fake that finds nothing
+  review:
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      result-id: ${{ steps.review.outputs.result-id }}
+    steps:
+    - name: Check out the base, with the history the range needs
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.base.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Check out the head, the actions under test
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        path: .action-under-test
+        persist-credentials: false
+
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Start the fake provider
+      id: provider
+      run: |-
+        bun .action-under-test/tests/fake-provider.ts --port-file "$RUNNER_TEMP/fake-provider.port" > "$RUNNER_TEMP/fake-provider.log" 2>&1 &
+        # shellcheck disable=SC2016 # the inner sh expands $1, given after _
+        timeout 10 sh -c 'until [ -s "$1" ]; do sleep 0.1; done' _ "$RUNNER_TEMP/fake-provider.port"
+        echo "base-url=http://127.0.0.1:$(cat "$RUNNER_TEMP/fake-provider.port")/v1" >> "$GITHUB_OUTPUT"
+
+    - name: Review the pull request
+      id: review
+      uses: ./.action-under-test/review # zizmor: ignore[self-repository]
+      with:
+        base-url: ${{ steps.provider.outputs.base-url }}
+        model: test-model
+        context-tokens: "1000000"
+        keyless: true
+
+    - name: Check that the review passed, kept its result, and went to the fake
+      env:
+        OUTCOME: ${{ steps.review.outputs.outcome }}
+        RESULT_ID: ${{ steps.review.outputs.result-id }}
+      run: |-
+        test "$OUTCOME" = pass
+        test -n "$RESULT_ID"
+        grep -F 'POST /v1/chat/completions 200' "$RUNNER_TEMP/fake-provider.log"
+
+    - name: Show what the fake provider was asked
+      if: ${{ failure() }}
+      run: cat "$RUNNER_TEMP/fake-provider.log"
+
+  # the review action's skips and refusals, each judged by its own step's outcome
+  review-skips:
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Check out the base, with the history the range needs
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.base.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Check out the head, the actions under test
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        path: .action-under-test
+        persist-credentials: false
+
+    - name: Review with no key, which skips
+      id: no-key
+      uses: ./.action-under-test/review # zizmor: ignore[self-repository]
+      continue-on-error: true
+
+    - name: Review with no key and on-no-key fail, which fails
+      id: on-no-key-fail
+      uses: ./.action-under-test/review # zizmor: ignore[self-repository]
+      continue-on-error: true
+      with:
+        on-no-key: fail
+
+    - name: Check out the head at the root, where the review must never run
+      env:
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: git checkout --quiet --detach "$HEAD_SHA"
+
+    - name: Review with the head checked out, which fails
+      id: head-checked-out
+      uses: ./.action-under-test/review # zizmor: ignore[self-repository]
+      continue-on-error: true
+
+    - name: Check what each review came to
+      env:
+        NO_KEY_OUTCOME: ${{ steps.no-key.outputs.outcome }}
+        ON_NO_KEY_FAIL: ${{ steps.on-no-key-fail.outcome }}
+        HEAD_CHECKED_OUT: ${{ steps.head-checked-out.outcome }}
+      run: |-
+        expect() { [ "$2" = "$3" ] || { echo "::error::$1: expected $3, got $2" >&2; exit 1; }; }
+        expect "No key: the review's outcome output" "$NO_KEY_OUTCOME" skipped
+        expect "No key and on-no-key fail: the step's outcome" "$ON_NO_KEY_FAIL" failure
+        expect "The head checked out: the step's outcome" "$HEAD_CHECKED_OUT" failure
+        if [ -e "$RUNNER_TEMP/quorum-action/bin/quorum" ]; then
+          echo '::error::A review that skipped or was refused installed quorum' >&2
+          exit 1
+        fi
+
+  # the post action, twice, against a fake GitHub that keeps what it is sent: the order of the requests, the summary comment
+  # created and then edited, and the token. The fake provider finds nothing, so no line comment and no review is sent here;
+  # quorum's own tests and the first try cover those.
+  post:
+    needs: review
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+    - name: Checks-out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Start the fake GitHub
+      id: github
+      run: |-
+        bun tests/fake-github.ts --event "$GITHUB_EVENT_PATH" --state open --port-file "$RUNNER_TEMP/fake-github.port" --log "$RUNNER_TEMP/fake-github.log" > "$RUNNER_TEMP/fake-github.out" 2>&1 &
+        # shellcheck disable=SC2016 # the inner sh expands $1, given after _
+        timeout 10 sh -c 'until [ -s "$1" ]; do sleep 0.1; done' _ "$RUNNER_TEMP/fake-github.port"
+        echo "api-url=http://127.0.0.1:$(cat "$RUNNER_TEMP/fake-github.port")" >> "$GITHUB_OUTPUT"
+
+    - name: Post the review
+      uses: ./post # zizmor: ignore[self-repository]
+      with:
+        result-id: ${{ needs.review.outputs.result-id }}
+        api-url: ${{ steps.github.outputs.api-url }}
+        github-token: test-token
+        code-scanning: "false"
+
+    - name: Check the requests of the first post
+      env:
+        REPOSITORY: ${{ github.repository }}
+        PULL_NUMBER: ${{ github.event.pull_request.number }}
+      run: |-
+        pull="/repos/$REPOSITORY/pulls/$PULL_NUMBER"
+        issue="/repos/$REPOSITORY/issues/$PULL_NUMBER"
+        bun tests/expect-requests.ts "$RUNNER_TEMP/fake-github.log" "GET $pull" "GET $issue/comments" "GET $pull/comments" "GET $pull/files" "POST $issue/comments"
+
+    - name: Post the review again
+      uses: ./post # zizmor: ignore[self-repository]
+      with:
+        result-id: ${{ needs.review.outputs.result-id }}
+        api-url: ${{ steps.github.outputs.api-url }}
+        github-token: test-token
+        code-scanning: "false"
+
+    - name: Check the requests of the second post
+      env:
+        REPOSITORY: ${{ github.repository }}
+        PULL_NUMBER: ${{ github.event.pull_request.number }}
+      run: |-
+        pull="/repos/$REPOSITORY/pulls/$PULL_NUMBER"
+        issue="/repos/$REPOSITORY/issues/$PULL_NUMBER"
+        bun tests/expect-requests.ts "$RUNNER_TEMP/fake-github.log" \
+          "GET $pull" "GET $issue/comments" "GET $pull/comments" "GET $pull/files" "POST $issue/comments" \
+          "GET $pull" "GET $issue/comments" "GET $pull/comments" "GET $pull/files" "PATCH /repos/$REPOSITORY/issues/comments/*"
+
+    - name: Show what the fake GitHub was sent
+      if: ${{ failure() }}
+      run: cat "$RUNNER_TEMP/fake-github.log"
+
+  # the post action's refusals: a model key in its environment, and a pull request that is closed
+  post-refusals:
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Checks-out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Start the fake GitHub, with the pull request open
+      id: open
+      run: |-
+        bun tests/fake-github.ts --event "$GITHUB_EVENT_PATH" --state open --port-file "$RUNNER_TEMP/fake-github-open.port" --log "$RUNNER_TEMP/fake-github-open.log" > "$RUNNER_TEMP/fake-github-open.out" 2>&1 &
+        # shellcheck disable=SC2016 # the inner sh expands $1, given after _
+        timeout 10 sh -c 'until [ -s "$1" ]; do sleep 0.1; done' _ "$RUNNER_TEMP/fake-github-open.port"
+        echo "api-url=http://127.0.0.1:$(cat "$RUNNER_TEMP/fake-github-open.port")" >> "$GITHUB_OUTPUT"
+
+    # the key is on this step alone: a job's env reaches every step, and the closed case below must not hold one
+    - name: Post with a model key in the environment, which must be refused
+      id: refused
+      uses: ./post # zizmor: ignore[self-repository]
+      continue-on-error: true
+      env:
+        OPENAI_API_KEY: test-key
+      with:
+        api-url: ${{ steps.open.outputs.api-url }}
+        github-token: test-token
+        code-scanning: "false"
+
+    - name: Check that the key was refused, before any request
+      env:
+        OUTCOME: ${{ steps.refused.outcome }}
+      run: |-
+        test "$OUTCOME" = failure
+        grep -F 'quorum post holds no model key' "$RUNNER_TEMP/quorum-action/post.log"
+        bun tests/expect-requests.ts "$RUNNER_TEMP/fake-github-open.log"
+
+    - name: Start the fake GitHub, with the pull request closed
+      id: closed
+      run: |-
+        bun tests/fake-github.ts --event "$GITHUB_EVENT_PATH" --state closed --port-file "$RUNNER_TEMP/fake-github-closed.port" --log "$RUNNER_TEMP/fake-github-closed.log" > "$RUNNER_TEMP/fake-github-closed.out" 2>&1 &
+        # shellcheck disable=SC2016 # the inner sh expands $1, given after _
+        timeout 10 sh -c 'until [ -s "$1" ]; do sleep 0.1; done' _ "$RUNNER_TEMP/fake-github-closed.port"
+        echo "api-url=http://127.0.0.1:$(cat "$RUNNER_TEMP/fake-github-closed.port")" >> "$GITHUB_OUTPUT"
+
+    - name: Post on a closed pull request, which must succeed
+      uses: ./post # zizmor: ignore[self-repository]
+      with:
+        api-url: ${{ steps.closed.outputs.api-url }}
+        github-token: test-token
+        code-scanning: "false"
+
+    - name: Check that the closed pull request was read, and nothing was written
+      env:
+        REPOSITORY: ${{ github.repository }}
+        PULL_NUMBER: ${{ github.event.pull_request.number }}
+      run: bun tests/expect-requests.ts "$RUNNER_TEMP/fake-github-closed.log" "GET /repos/$REPOSITORY/pulls/$PULL_NUMBER"
