@@ -1,0 +1,139 @@
+name: quorum-action review
+description: Review a pull request with quorum, and keep its result as an artifact
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  api-key:
+    description: The model key. It reaches the review step alone, and nothing prints it.
+    required: false
+    default: ""
+  voter-api-key:
+    description: The voter's model key, for a voter with a provider of its own.
+    required: false
+    default: ""
+  preset:
+    description: quorum's provider preset, such as ollama, lmstudio, llamacpp or vllm. Empty leaves the provider to the config file or to quorum's defaults.
+    required: false
+    default: ""
+  base-url:
+    description: The provider's base URL. Empty leaves it to the preset, the config file or quorum's defaults.
+    required: false
+    default: ""
+  model:
+    description: The model's id. Empty leaves it to the config file or to quorum's defaults.
+    required: false
+    default: ""
+  context-tokens:
+    description: The model's context window in tokens. Empty leaves it to the config file or to quorum's defaults.
+    required: false
+    default: ""
+  voter-preset:
+    description: The voter's provider preset. Empty leaves the voter to the finder's provider.
+    required: false
+    default: ""
+  voter-base-url:
+    description: The voter provider's base URL.
+    required: false
+    default: ""
+  voter-model:
+    description: The voter model's id.
+    required: false
+    default: ""
+  voter-context-tokens:
+    description: The voter model's context window in tokens.
+    required: false
+    default: ""
+  config:
+    description: A config file of the base checkout, a path relative to the repository's root with no .. in it. Empty names none.
+    required: false
+    default: ""
+  profiles:
+    description: The profiles to run, separated by commas. Empty leaves quorum's default.
+    required: false
+    default: ""
+  keyless:
+    description: "true when the provider needs no key, so that an empty api-key is no reason to skip."
+    required: false
+    default: "false"
+  on-no-key:
+    description: "What an empty api-key does, for a provider that needs one: skip, with a notice, or fail."
+    required: false
+    default: skip
+  timeout-minutes:
+    description: The review job's timeout in minutes. quorum's own deadline is 10 minutes less, 5 at least and 1440 at most, so that its result is written before the job stops.
+    required: false
+    default: "45"
+  quorum-version:
+    description: The quorum release to install, three numbers separated by dots, such as 0.21.0. Empty installs the release this commit of quorum-action pins, checked by its SHA-256; any other release is checked by its build attestation, which needs the GitHub CLI.
+    required: false
+    default: ""
+
+outputs:
+  result-id:
+    description: The id of the artifact that holds quorum-result.json, the public view. Empty when no result was written.
+    value: ${{ steps.upload.outputs.artifact-id }}
+  outcome:
+    description: "What the review came to: skipped, pass, findings, incomplete, interrupted or error."
+    value: ${{ steps.outcome.outputs.outcome || steps.check.outputs.outcome }}
+  exit-code:
+    description: quorum's exit code. Empty when quorum wrote no brief line.
+    value: ${{ steps.outcome.outputs.exit-code }}
+  quorum-version:
+    description: The quorum release that was installed.
+    value: ${{ steps.install.outputs.quorum-version }}
+
+runs:
+  using: composite
+  steps:
+  - id: check
+    shell: bash
+    env:
+      HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      INPUT_API_KEY_SET: ${{ inputs.api-key != '' }}
+      INPUT_PRESET: ${{ inputs.preset }}
+      INPUT_KEYLESS: ${{ inputs.keyless }}
+      INPUT_ON_NO_KEY: ${{ inputs.on-no-key }}
+    run: '"$GITHUB_ACTION_PATH/../scripts/check-job.sh" review'
+  - id: install
+    if: ${{ steps.check.outputs.skip != 'true' }}
+    shell: bash
+    env:
+      INPUT_QUORUM_VERSION: ${{ inputs.quorum-version }}
+      GH_TOKEN: ${{ github.token }}
+    run: '"$GITHUB_ACTION_PATH/../scripts/install.sh"'
+  - id: review
+    if: ${{ steps.check.outputs.skip != 'true' }}
+    shell: bash
+    env:
+      INPUT_PRESET: ${{ inputs.preset }}
+      INPUT_BASE_URL: ${{ inputs.base-url }}
+      INPUT_MODEL: ${{ inputs.model }}
+      INPUT_CONTEXT_TOKENS: ${{ inputs.context-tokens }}
+      INPUT_VOTER_PRESET: ${{ inputs.voter-preset }}
+      INPUT_VOTER_BASE_URL: ${{ inputs.voter-base-url }}
+      INPUT_VOTER_MODEL: ${{ inputs.voter-model }}
+      INPUT_VOTER_CONTEXT_TOKENS: ${{ inputs.voter-context-tokens }}
+      INPUT_CONFIG: ${{ inputs.config }}
+      INPUT_PROFILES: ${{ inputs.profiles }}
+      INPUT_KEYLESS: ${{ inputs.keyless }}
+      INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      QUORUM_RESEARCH_API_KEY: ${{ inputs.api-key }}
+      QUORUM_VOTER_API_KEY: ${{ inputs.voter-api-key }}
+    run: '"$GITHUB_ACTION_PATH/../scripts/review.sh"'
+  - id: outcome
+    if: ${{ !cancelled() && steps.check.outputs.skip != 'true' }}
+    shell: bash
+    run: '"$GITHUB_ACTION_PATH/../scripts/outcome.sh"'
+  - id: upload
+    if: ${{ !cancelled() && steps.outcome.outputs.result == 'true' }}
+    uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    with:
+      name: quorum-result-${{ github.run_attempt }}
+      path: ${{ runner.temp }}/quorum-action/quorum-result.json
+      retention-days: 1
+      if-no-files-found: error
