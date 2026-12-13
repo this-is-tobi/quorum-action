@@ -1,0 +1,29 @@
+# Releases through release-please and the owner's catalogue. Unlike docpress-action's, whose `paths-ignore` skips all of
+# .github/**, `paths` here lets review.yml through: it is shipped code that callers pin, so a change to it alone must
+# make a release-please run, and a change to the rest of .github/** must not.
+name: CD
+
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - "**"
+    - "!.github/**"
+    - .github/workflows/review.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release:
+    uses: this-is-tobi/github-workflows/.github/workflows/release-app.yml@v0
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    with:
+      TAG_MAJOR_AND_MINOR: true
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
