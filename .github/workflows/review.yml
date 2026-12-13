@@ -1,0 +1,176 @@
+name: quorum
+
+on:
+  workflow_call:
+    inputs:
+      preset:
+        description: quorum's provider preset, such as ollama, lmstudio, llamacpp or vllm; else the QUORUM_PRESET variable. Empty leaves the provider to the config file or to quorum's defaults.
+        type: string
+        default: ""
+      base-url:
+        description: The provider's base URL; else the QUORUM_BASE_URL variable. Empty leaves it to the preset, the config file or quorum's defaults.
+        type: string
+        default: ""
+      model:
+        description: The model's id; else the QUORUM_MODEL variable. Empty leaves it to the config file or to quorum's defaults.
+        type: string
+        default: ""
+      context-tokens:
+        description: The model's context window in tokens; else the QUORUM_CONTEXT_TOKENS variable. Empty leaves it to the config file or to quorum's defaults.
+        type: string
+        default: ""
+      voter-preset:
+        description: The voter's provider preset; else the QUORUM_VOTER_PRESET variable. Empty leaves the voter to the finder's provider.
+        type: string
+        default: ""
+      voter-base-url:
+        description: The voter provider's base URL; else the QUORUM_VOTER_BASE_URL variable.
+        type: string
+        default: ""
+      voter-model:
+        description: The voter model's id; else the QUORUM_VOTER_MODEL variable.
+        type: string
+        default: ""
+      voter-context-tokens:
+        description: The voter model's context window in tokens; else the QUORUM_VOTER_CONTEXT_TOKENS variable.
+        type: string
+        default: ""
+      config:
+        description: A config file of the base branch, a path relative to the repository's root with no .. in it. Empty names none.
+        type: string
+        default: ""
+      profiles:
+        description: The profiles to run, separated by commas; else the QUORUM_PROFILES variable; else quorum's default.
+        type: string
+        default: ""
+      keyless:
+        description: The provider needs no key, so a missing api-key is no reason to skip.
+        type: boolean
+        default: false
+      on-no-key:
+        description: What a missing key does, for a provider that needs one; skip, with a notice, or fail.
+        type: string
+        default: skip
+      review-drafts:
+        description: Review a draft pull request too. Otherwise a draft is skipped until it is ready for review.
+        type: boolean
+        default: false
+      comments:
+        description: "What to post: both, the summary comment and the line comments; summary, the summary comment alone; or lines, the line comments alone."
+        type: string
+        default: both
+      comment-profiles:
+        description: Post line comments of these profiles only, separated by commas. Empty posts every profile's.
+        type: string
+        default: ""
+      comment-confidence:
+        description: Post line comments at these confidences only, separated by commas; high, medium, low or unreviewed. Empty posts every confidence.
+        type: string
+        default: ""
+      max-comments:
+        description: At most this many line and file comments per push, a whole number from 1 to 25, 20 by default. The others stay in the summary comment.
+        type: number
+        default: 20
+      code-scanning:
+        description: "Upload the SARIF to code scanning: auto, on a public repository only; true; or false."
+        type: string
+        default: auto
+      runs-on:
+        description: The runner, as a JSON label or array of labels, such as "ubuntu-latest" or ["self-hosted", "linux"].
+        type: string
+        default: '["ubuntu-latest"]'
+      timeout-minutes:
+        description: The review job's timeout in minutes. quorum's own deadline is 10 minutes less, so that its result is written before the job stops.
+        type: number
+        default: 45
+      quorum-version:
+        description: Another quorum release than the one this version of the Action pins, three numbers separated by dots, such as 0.21.0. Any other release is checked by its build attestation, which needs the GitHub CLI.
+        type: string
+        default: ""
+    secrets:
+      api-key:
+        required: false
+      voter-api-key:
+        required: false
+    outputs:
+      result-id:
+        description: The id of the artifact holding quorum-result.json, the public view; empty when no result was written.
+        value: ${{ jobs.review.outputs.result-id }}
+      outcome:
+        description: skipped, pass, findings, incomplete, interrupted or error.
+        value: ${{ jobs.review.outputs.outcome }}
+
+permissions: {}
+
+jobs:
+  review:
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (inputs.review-drafts || !github.event.pull_request.draft)
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    concurrency:
+      group: quorum-review-${{ github.workflow }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    outputs:
+      result-id: ${{ steps.review.outputs.result-id }}
+      outcome: ${{ steps.review.outputs.outcome }}
+    steps:
+    - name: Check out the base, with the history the range needs
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.base.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Review the pull request with quorum
+      id: review
+      uses: $/review
+      with:
+        api-key: ${{ secrets.api-key }}
+        voter-api-key: ${{ secrets.voter-api-key }}
+        preset: ${{ inputs.preset || vars.QUORUM_PRESET }}
+        base-url: ${{ inputs.base-url || vars.QUORUM_BASE_URL }}
+        model: ${{ inputs.model || vars.QUORUM_MODEL }}
+        context-tokens: ${{ inputs.context-tokens || vars.QUORUM_CONTEXT_TOKENS }}
+        voter-preset: ${{ inputs.voter-preset || vars.QUORUM_VOTER_PRESET }}
+        voter-base-url: ${{ inputs.voter-base-url || vars.QUORUM_VOTER_BASE_URL }}
+        voter-model: ${{ inputs.voter-model || vars.QUORUM_VOTER_MODEL }}
+        voter-context-tokens: ${{ inputs.voter-context-tokens || vars.QUORUM_VOTER_CONTEXT_TOKENS }}
+        config: ${{ inputs.config }}
+        profiles: ${{ inputs.profiles || vars.QUORUM_PROFILES }}
+        keyless: ${{ inputs.keyless }}
+        on-no-key: ${{ inputs.on-no-key }}
+        timeout-minutes: ${{ inputs.timeout-minutes }}
+        quorum-version: ${{ inputs.quorum-version }}
+
+  post:
+    needs: review
+    if: >-
+      !cancelled()
+      && needs.review.result != 'skipped'
+      && needs.review.result != 'cancelled'
+      && needs.review.outputs.outcome != 'skipped'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      security-events: write
+    concurrency:
+      group: quorum-post-${{ github.workflow }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+    - name: Post the review on the pull request
+      uses: $/post
+      with:
+        result-id: ${{ needs.review.outputs.result-id }}
+        comments: ${{ inputs.comments }}
+        comment-profiles: ${{ inputs.comment-profiles }}
+        comment-confidence: ${{ inputs.comment-confidence }}
+        max-comments: ${{ inputs.max-comments }}
+        code-scanning: ${{ inputs.code-scanning }}
+        quorum-version: ${{ inputs.quorum-version }}
