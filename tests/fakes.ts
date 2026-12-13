@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
@@ -13,6 +13,20 @@ export const TARGETS = [
 
 export type DigestTool = 'sha256sum' | 'shasum'
 
+/** The commit the fake git reports as HEAD, by default: the base commit of the pull requests under test. */
+export const BASE_SHA = '1234567890abcdef1234567890abcdef12345678'
+/** The pull request's head commit under test. */
+export const HEAD_SHA = 'fedcba0987654321fedcba0987654321fedcba09'
+
+export interface FakeQuorum {
+  /** The exit code; 0 by default. */
+  exit?: number
+  /** The brief line it prints and writes; `null` writes and prints nothing. */
+  brief?: string | null
+  /** Whether it writes the JSON result; true by default. */
+  result?: boolean
+}
+
 export interface SandboxOptions {
   /** What the fixture binary prints after `quorum `. */
   binaryVersion?: string
@@ -22,6 +36,10 @@ export interface SandboxOptions {
   gh?: false | { exit: number }
   /** The exit code of the fake curl. */
   curlExit?: number
+  /** What the fake git prints for `rev-parse HEAD`; `null` is a git that fails; `BASE_SHA` by default. */
+  gitHead?: string | null
+  /** The fake quorum: it records its arguments and its environment, and writes the files `--output` names. */
+  quorum?: FakeQuorum
   /** The digest tools on the PATH. */
   digestTools?: DigestTool[]
   /** Changes to the runner's environment; `undefined` removes a variable. */
@@ -32,6 +50,7 @@ export interface RunResult {
   status: number | null
   stdout: string
   stderr: string
+  pid: number
 }
 
 export interface Sandbox {
@@ -40,22 +59,29 @@ export interface Sandbox {
   runnerTemp: string
   /** Where install.sh puts quorum. */
   installDir: string
-  run: () => RunResult
+  /** GITHUB_WORKSPACE, the repository checked out. */
+  workspace: string
+  /** `$RUNNER_TEMP/quorum-action`, where the result and the brief line are written. */
+  resultDir: string
+  /** Runs one script of `scripts/` as a step does: `install.sh` by default, `env` over the runner's environment. */
+  run: (script?: string, env?: Record<string, string | undefined>, args?: string[]) => RunResult
   /** The arguments of each call of a fake tool, in order. */
   calls: (tool: string) => string[][]
+  /** The environment and the process id of the fake quorum's call, or `null` when it was not called. */
+  quorumCall: () => { env: Record<string, string>, pid: number } | null
   githubPath: () => string
   githubOutput: () => string
   stepSummary: () => string
   cleanup: () => void
 }
 
-const SCRIPTS = ['install.sh', 'pin-lib.sh']
 const REAL_TOOLS = [
   'mkdir',
   'mktemp',
   'rm',
   'install',
   'cp',
+  'env',
 ]
 
 export function pinLines(digest: string, version = '0.21.0'): string[] {
@@ -118,6 +144,37 @@ printf '\n' >> "$log"
 `
 }
 
+interface FakeQuorumFiles {
+  calls: string
+  env: string
+  pid: string
+}
+
+/** A quorum that records its arguments, its environment and its process id, then writes what `--output` names. */
+function fakeQuorum(options: FakeQuorum, files: FakeQuorumFiles): string {
+  const brief = options.brief === undefined
+    ? 'quorum: pass: nothing kept; exit 0'
+    : options.brief
+  const write = (variable: string, content: string): string => `[ -z "${variable}" ] || printf '%s\\n' ${quote(content)} > "${variable}" || { echo 'fake quorum: cannot write its output' >&2; exit 97; }\n`
+  return `#!/bin/sh
+${recorder(files.calls)}env > ${quote(files.env)}
+printf '%s\\n' "$$" > ${quote(files.pid)}
+json=
+brief=
+for arg in "$@"; do
+  case "$arg" in
+    json=*) json=\${arg#json=} ;;
+    brief=*) brief=\${arg#brief=} ;;
+  esac
+done
+${options.result === false
+  ? ''
+  : write('$json', '{"model":"test-model"}')}${brief === null
+  ? ''
+  : `${write('$brief', brief)}printf '%s\\n' ${quote(brief)}\n`}exit ${options.exit ?? 0}
+`
+}
+
 export function makeSandbox(options: SandboxOptions = {}): Sandbox {
   const dir = mkdtempSync(join(tmpdir(), 'quorum-action-'))
   try {
@@ -133,6 +190,7 @@ function buildSandbox(dir: string, options: SandboxOptions): Sandbox {
   const bin = join(dir, 'bin')
   const calls = join(dir, 'calls')
   const runnerTemp = join(dir, 'runner-temp')
+  const workspace = join(dir, 'workspace')
   const files = {
     path: join(dir, 'github-path'),
     output: join(dir, 'github-output'),
@@ -143,13 +201,14 @@ function buildSandbox(dir: string, options: SandboxOptions): Sandbox {
     bin,
     calls,
     runnerTemp,
+    workspace,
   ]) {
     mkdirSync(directory, { recursive: true })
   }
   for (const file of Object.values(files)) {
     writeFileSync(file, '')
   }
-  for (const script of SCRIPTS) {
+  for (const script of readdirSync(new URL('../scripts/', import.meta.url))) {
     cpSync(new URL(`../scripts/${script}`, import.meta.url), join(root, 'scripts', script))
   }
 
@@ -189,6 +248,24 @@ exit ${gh.exit}
     writeTool(bin, tool, `#!/bin/sh\n${recorder(join(calls, tool))}${check}exec ${digestCommand()} "$@"\n`)
   }
 
+  const head = options.gitHead === undefined
+    ? BASE_SHA
+    : options.gitHead
+  writeTool(bin, 'git', `#!/bin/sh
+${recorder(join(calls, 'git'))}${head === null
+  ? 'echo \'fatal: not a git repository\' >&2\nexit 128\n'
+  : `case "$*" in
+  *'rev-parse HEAD') printf '%s\\n' ${quote(head)}; exit 0 ;;
+esac
+echo 'fake git: only rev-parse HEAD is answered' >&2
+exit 2
+`}`)
+  writeTool(bin, 'quorum', fakeQuorum(options.quorum ?? {}, {
+    calls: join(calls, 'quorum'),
+    env: join(dir, 'quorum-env'),
+    pid: join(dir, 'quorum-pid'),
+  }))
+
   const env: Record<string, string | undefined> = {
     PATH: bin,
     RUNNER_OS: 'Linux',
@@ -198,6 +275,7 @@ exit ${gh.exit}
     GITHUB_PATH: files.path,
     GITHUB_OUTPUT: files.output,
     GITHUB_STEP_SUMMARY: files.summary,
+    GITHUB_WORKSPACE: workspace,
     GH_TOKEN: 'test-token',
     INPUT_QUORUM_VERSION: '',
     ...options.env,
@@ -208,14 +286,45 @@ exit ${gh.exit}
     root,
     runnerTemp,
     installDir: join(runnerTemp, 'quorum-action', 'bin'),
-    run() {
+    workspace,
+    resultDir: join(runnerTemp, 'quorum-action'),
+    run(script = 'install.sh', extra = {}, args = []) {
       const result = spawnSync(which('bash'), [
-        join(root, 'scripts', 'install.sh'),
+        join(root, 'scripts', script),
+        ...args,
       ], {
-        env: Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined)) as Record<string, string>,
+        env: Object.fromEntries(Object.entries({
+          ...env,
+          ...extra,
+        }).filter(([, value]) => value !== undefined)) as Record<string, string>,
         encoding: 'utf8',
       })
-      return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+      return {
+        status: result.status,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        pid: result.pid,
+      }
+    },
+    quorumCall() {
+      if (!existsSync(join(dir, 'quorum-pid'))) {
+        return null
+      }
+      const pairs = read(join(dir, 'quorum-env')).split('\n').flatMap((line) => {
+        const at = line.indexOf('=')
+        return at > 0
+          ? [
+              [
+                line.slice(0, at),
+                line.slice(at + 1),
+              ] as const,
+            ]
+          : []
+      })
+      return {
+        env: Object.fromEntries(pairs),
+        pid: Number(read(join(dir, 'quorum-pid')).trim()),
+      }
     },
     calls(tool) {
       const log = join(calls, tool)
