@@ -1,0 +1,10 @@
+# actionlint 1.7.12 does not know the self-repository syntax `uses: $/<path>`,
+# which refers to an action of the repository the workflow is in, at the commit
+# the workflow runs from (GitHub added it on 2026-07-30, runner 2.336.0 or newer:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax),
+# and reports it as an action without a ref. This ignores that one message, for
+# review.yml's `$/review` and `$/post` alone; every other rule still applies to it.
+paths:
+  .github/workflows/review.yml:
+    ignore:
+    - 'specifying action "\$/(?:review|post)" in invalid format because ref is missing'
