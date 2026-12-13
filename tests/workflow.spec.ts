@@ -379,7 +379,7 @@ describe('the Action\'s own CI, ci.yml', () => {
     expect(ci.permissions).toEqual({})
   })
 
-  it('has the jobs of Decision 19 but quorum-pin, which Task 13 adds, with the gate last', () => {
+  it('has the jobs of Decision 19, with the gate last', () => {
     expect(Object.keys(ci.jobs)).toEqual([
       'expose-vars',
       'lint-js',
@@ -388,6 +388,7 @@ describe('the Action\'s own CI, ci.yml', () => {
       'lint-commits',
       'shellcheck',
       'unit',
+      'quorum-pin',
       'tests',
       'all-jobs-passed',
     ])
@@ -403,14 +404,35 @@ describe('the Action\'s own CI, ci.yml', () => {
   })
 
   it('grants each job what the job or the workflow it calls reads, and nothing is written', () => {
-    for (const [name, job] of Object.entries<any>(ci.jobs)) {
-      const expected = name === 'all-jobs-passed'
-        ? undefined
-        : name === 'tests'
-          ? { actions: 'read', contents: 'read' }
-          : { contents: 'read' }
-      expect(job.permissions, name).toEqual(expected)
+    const reads: Record<string, Record<string, string> | undefined> = {
+      'all-jobs-passed': undefined,
+      'quorum-pin': { contents: 'read', attestations: 'read' },
+      tests: { actions: 'read', contents: 'read' },
     }
+    for (const [name, job] of Object.entries<any>(ci.jobs)) {
+      expect(job.permissions, name).toEqual(name in reads
+        ? reads[name]
+        : { contents: 'read' })
+    }
+  })
+
+  it('checks each pinned binary against quorum\'s build attestation, with the job\'s token, and the gate waits for it', () => {
+    const job = ci.jobs['quorum-pin']
+    expect(job['runs-on']).toBe('ubuntu-latest')
+    expect(job.needs).toEqual(['expose-vars'])
+    expect(job.steps).toEqual([
+      {
+        name: 'Checks-out repository',
+        uses: CHECKOUT,
+        with: { 'persist-credentials': false },
+      },
+      {
+        name: 'Check each pinned binary against quorum\'s build attestation',
+        env: { GH_TOKEN: '${{ github.token }}' },
+        run: 'scripts/pin.sh check',
+      },
+    ])
+    expect(ci.jobs['all-jobs-passed'].needs).toContain('quorum-pin')
   })
 
   it('makes the gate wait for every other job, and run whatever they came to', () => {

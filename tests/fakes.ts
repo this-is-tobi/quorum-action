@@ -12,6 +12,8 @@ export const TARGETS = [
   'darwin-arm64',
 ] as const
 
+export type Target = (typeof TARGETS)[number]
+
 export type DigestTool = 'sha256sum' | 'shasum'
 
 /** The commit the fake git reports as HEAD, by default: the base commit of the pull requests under test. */
@@ -41,10 +43,12 @@ export interface SandboxOptions {
   binaryVersion?: string
   /** The content of quorum.pin, or `null` for no file; by default a valid pin of 0.21.0 that holds the fixture's digest for every target. */
   pin?: string | null
-  /** `false` leaves gh off the PATH; otherwise the exit code of the fake. */
-  gh?: false | { exit: number }
+  /** `false` leaves gh off the PATH; otherwise the exit code of the fake, for the file of `target` alone when it is given. */
+  gh?: false | { exit: number, target?: Target }
   /** The exit code of the fake curl. */
   curlExit?: number
+  /** What the fake curl serves for a target's binary instead of the fixture. */
+  binaries?: Partial<Record<Target, string>>
   /** What the fake git prints for `rev-parse HEAD`; `null` is a git that fails; `BASE_SHA` by default. */
   gitHead?: string | null
   /** The fake quorum: it records its arguments and its environment, and writes the files `--output` names. */
@@ -92,6 +96,8 @@ const REAL_TOOLS = [
   'cp',
   'env',
   'tee',
+  'mv',
+  'chmod',
 ]
 
 export function pinLines(digest: string, version = '0.21.0'): string[] {
@@ -239,24 +245,36 @@ function buildSandbox(dir: string, options: SandboxOptions): Sandbox {
   for (const tool of REAL_TOOLS) {
     symlinkSync(which(tool), join(bin, tool))
   }
+  const served = Object.entries(options.binaries ?? {}).map(([target, content]) => {
+    const file = join(dir, `fixture-${target}`)
+    writeFileSync(file, content)
+    return `  */quorum-${target}) source=${quote(file)} ;;\n`
+  })
   writeTool(bin, 'curl', String.raw`#!/bin/sh
 ${recorder(join(calls, 'curl'))}out=
+url=
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -o ]; then out=$2; fi
+  url=$1
   shift
 done
 if [ ${options.curlExit ?? 0} -ne 0 ]; then
   echo 'curl: (22) The requested URL returned error: 404' >&2
   exit ${options.curlExit ?? 0}
 fi
-cp ${quote(fixture)} "$out"
+source=${quote(fixture)}
+case "$url" in
+${served.join('')}esac
+cp "$source" "$out"
 `)
   const gh = options.gh ?? { exit: 0 }
   if (gh) {
     writeTool(bin, 'gh', String.raw`#!/bin/sh
 ${recorder(join(calls, 'gh'))}echo 'sentinel-gh-output'
 echo 'sentinel-gh-output' >&2
-exit ${gh.exit}
+${gh.target === undefined
+  ? ''
+  : `case "$3" in\n  *'/quorum-${gh.target}') ;;\n  *) exit 0 ;;\nesac\n`}exit ${gh.exit}
 `)
   }
   for (const tool of options.digestTools ?? ['sha256sum']) {

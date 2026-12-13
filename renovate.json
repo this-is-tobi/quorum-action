@@ -1,0 +1,94 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "timezone": "Europe/Paris",
+  "schedule": ["before 6am on monday"],
+  "prConcurrentLimit": 5,
+  "minimumReleaseAge": "3 days",
+  "labels": ["dependencies"],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on the first day of the month"]
+  },
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": ["dependencies", "security"],
+    "schedule": ["at any time"]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The quorum release the action runs, and the SHA-256 of each of its binaries: quorum.pin holds one line per target, so that each match replaces within its own line",
+      "managerFilePatterns": ["/^quorum\\.pin$/"],
+      "matchStrings": [
+        "(?<target>linux-x64|linux-arm64|darwin-x64|darwin-arm64) (?<currentValue>\\d+\\.\\d+\\.\\d+) (?<currentDigest>[0-9a-f]{64})"
+      ],
+      "datasourceTemplate": "github-release-attachments",
+      "depNameTemplate": "this-is-tobi/quorum",
+      "extractVersionTemplate": "^v(?<version>.+)$",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group non-major updates into a single PR to keep review cheap",
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "non-major dependencies"
+    },
+    {
+      "description": "Majors stay separate, they need a deliberate look",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Actions used only by this repo's own CI/CD workflows don't affect consumers, so keep them as chores - no need to cut a release for internal tooling bumps. review.yml is the one workflow they do not apply to: it is the reusable workflow consumers call, so the rule below, which comes after this one and wins over it, takes it back as 'fix'.",
+      "matchManagers": ["github-actions"],
+      "matchFileNames": [".github/workflows/**"],
+      "semanticCommitType": "chore",
+      "commitMessageTopic": "{{depName}}"
+    },
+    {
+      "description": "Actions in the files that run in a consumer's repository (action.yml, review/action.yml, post/action.yml, and the reusable workflow review.yml) run on behalf of consumers, so bumps land as 'fix' to cut a patch release and move the v0 tag downstream repos consume. Our release-please config (release-type: simple, default versioning strategy) only bumps the version for 'fix'/'feat'/breaking commits, not 'build' or 'chore' - so this must stay 'fix' to actually trigger a release. It comes after the chore rule for this repo's own workflows, which also matches review.yml, so that it wins. They get a group of their own, so that the chores of the non-major group do not decide the type of their commit.",
+      "matchManagers": ["github-actions"],
+      "matchFileNames": [
+        "action.yml",
+        "review/action.yml",
+        "post/action.yml",
+        ".github/workflows/review.yml"
+      ],
+      "groupName": "actions run for the caller",
+      "semanticCommitType": "fix",
+      "commitMessageTopic": "{{depName}}"
+    },
+    {
+      "description": "quorum is ours: a release reaches the action at once, in a PR of its own, as 'fix' for release-please to cut a release of the action and move the v0 tag",
+      "matchManagers": ["custom.regex"],
+      "matchDepNames": ["this-is-tobi/quorum"],
+      "groupName": "quorum",
+      "semanticCommitType": "fix",
+      "commitMessageTopic": "quorum",
+      "minimumReleaseAge": null,
+      "schedule": ["at any time"]
+    },
+    {
+      "description": "Keep the bun pin in package.json and mise.toml in one PR",
+      "matchPackageNames": ["bun", "oven-sh/bun"],
+      "groupName": "bun"
+    },
+    {
+      "description": "No wait for our own reusable workflows: a fix released there has to reach this repository at once",
+      "matchDepNames": ["this-is-tobi/github-workflows"],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "Lock file maintenance has no release timestamp for Renovate to age, so with minimumReleaseAge set its renovate/stability-days status stays pending forever. bun enforces the same age itself while it regenerates bun.lock (bunfig.toml), which is the check that actually protects the lock file",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "minimumReleaseAge": null
+    }
+  ]
+}

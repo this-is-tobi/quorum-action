@@ -103,6 +103,26 @@ jobs:
     - name: Run the unit tests
       run: bun test
 
+  # Each binary the pin holds, against its SHA-256 and quorum's build attestation; `attestations: read` is for gh's
+  # verification
+  quorum-pin:
+    needs:
+    - expose-vars
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+    - name: Checks-out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Check each pinned binary against quorum's build attestation
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: scripts/pin.sh check
+
   # The actions and the reusable workflow, run on this pull request's own event; `actions: read` is for the post action's
   # download of the review's result
   tests:
@@ -127,6 +147,7 @@ jobs:
     - lint-commits
     - shellcheck
     - unit
+    - quorum-pin
     - tests
     uses: this-is-tobi/github-workflows/.github/workflows/check-jobs.yml@v0
     with:
