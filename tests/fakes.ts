@@ -25,6 +25,14 @@ export interface FakeQuorum {
   brief?: string | null
   /** Whether it writes the JSON result; true by default. */
   result?: boolean
+  /** What it writes where `--output markdown=` names a file, or `null` for no file; a one-line report by default. */
+  markdown?: string | null
+  /** What it writes where `--output sarif=` names a file, or `null` for no file; a one-line report by default. */
+  sarif?: string | null
+  /** The lines it prints on stderr, as `quorum post` does; none by default. */
+  lines?: string[]
+  /** The lines it prints on stdout; none by default. */
+  stdout?: string[]
 }
 
 export interface SandboxOptions {
@@ -82,6 +90,7 @@ const REAL_TOOLS = [
   'install',
   'cp',
   'env',
+  'tee',
 ]
 
 export function pinLines(digest: string, version = '0.21.0'): string[] {
@@ -161,17 +170,25 @@ ${recorder(files.calls)}env > ${quote(files.env)}
 printf '%s\\n' "$$" > ${quote(files.pid)}
 json=
 brief=
+markdown=
+sarif=
 for arg in "$@"; do
   case "$arg" in
     json=*) json=\${arg#json=} ;;
     brief=*) brief=\${arg#brief=} ;;
+    markdown=*) markdown=\${arg#markdown=} ;;
+    sarif=*) sarif=\${arg#sarif=} ;;
   esac
 done
 ${options.result === false
   ? ''
-  : write('$json', '{"model":"test-model"}')}${brief === null
+  : write('$json', '{"model":"test-model"}')}${options.markdown === null
   ? ''
-  : `${write('$brief', brief)}printf '%s\\n' ${quote(brief)}\n`}exit ${options.exit ?? 0}
+  : write('$markdown', options.markdown ?? '# the summary')}${options.sarif === null
+  ? ''
+  : write('$sarif', options.sarif ?? '{"version":"2.1.0"}')}${brief === null
+  ? ''
+  : `${write('$brief', brief)}printf '%s\\n' ${quote(brief)}\n`}${(options.stdout ?? []).map(line => `printf '%s\\n' ${quote(line)}\n`).join('')}${(options.lines ?? []).map(line => `printf '%s\\n' ${quote(line)} >&2\n`).join('')}exit ${options.exit ?? 0}
 `
 }
 
