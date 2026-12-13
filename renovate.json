@@ -10,6 +10,7 @@
   "prConcurrentLimit": 5,
   "minimumReleaseAge": "3 days",
   "labels": ["dependencies"],
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": ["before 6am on the first day of the month"]
@@ -23,10 +24,10 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "The quorum release the action runs, and the SHA-256 of each of its binaries: quorum.pin holds one line per target, so that each match replaces within its own line",
+      "description": "The quorum release the action runs: Renovate moves the version on each line of quorum.pin, one line per target, and pin-quorum.yml writes the digests. A digest is matched and not captured, because the datasource would look the release up by the version of the pin, which carries no v, unlike quorum's tags: the lookup would fail, and Renovate would skip the dependency",
       "managerFilePatterns": ["/^quorum\\.pin$/"],
       "matchStrings": [
-        "(?<target>linux-x64|linux-arm64|darwin-x64|darwin-arm64) (?<currentValue>\\d+\\.\\d+\\.\\d+) (?<currentDigest>[0-9a-f]{64})"
+        "(?<target>linux-x64|linux-arm64|darwin-x64|darwin-arm64) (?<currentValue>\\d+\\.\\d+\\.\\d+) [0-9a-f]{64}"
       ],
       "datasourceTemplate": "github-release-attachments",
       "depNameTemplate": "this-is-tobi/quorum",

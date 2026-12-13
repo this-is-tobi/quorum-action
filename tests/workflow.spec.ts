@@ -655,3 +655,172 @@ describe('the Action\'s own tests, tests.yml', () => {
     }
   })
 })
+
+describe('the pin workflow, pin-quorum.yml', () => {
+  const { workflow: pinQuorum, document: source } = readWorkflow('pin-quorum.yml')
+  const { workflow: ci } = readWorkflow('ci.yml')
+  const job = pinQuorum.jobs.pin
+  const [checkout, base, write, commit, token, push] = job.steps
+  const ON_CHANGE = 'steps.commit.outputs.changed == \'true\''
+
+  /** The commands of a script, one for each line: no comment and no blank line. */
+  function commandsOf(step: any): string[] {
+    return step.run.split('\n').map((line: string) => line.trim()).filter((line: string) => line !== '' && !line.startsWith('#'))
+  }
+
+  it('runs on a pull request against main that changes quorum.pin alone, and grants nothing at the top', () => {
+    expect(pinQuorum.on).toEqual({
+      pull_request: {
+        branches: ['main'],
+        paths: ['quorum.pin'],
+      },
+    })
+    expect(pinQuorum.permissions).toEqual({})
+  })
+
+  it('has the one job, and gives each pull request a group of its own, which cancels the run it supersedes', () => {
+    expect(Object.keys(pinQuorum.jobs)).toEqual(['pin'])
+    expect(pinQuorum.concurrency).toEqual({
+      group: 'pin-quorum-${{ github.event.pull_request.number }}',
+      'cancel-in-progress': true,
+    })
+  })
+
+  it('runs for a branch of Renovate in this repository alone: its author, its head repository and its head ref, all three', () => {
+    expect(job.if).toBe(
+      'github.event.pull_request.user.login == \'renovate[bot]\' '
+      + '&& github.event.pull_request.head.repo.full_name == github.repository '
+      + '&& startsWith(github.event.pull_request.head.ref, \'renovate/\')',
+    )
+    expect(job['runs-on']).toBe('ubuntu-latest')
+    expect(job['timeout-minutes']).toBe(10)
+  })
+
+  it('reads the contents and the attestations, as quorum-pin does, and holds no write permission', () => {
+    expect(job.permissions).toEqual({ contents: 'read', attestations: 'read' })
+    expect(job.permissions).toEqual(ci.jobs['quorum-pin'].permissions)
+    expect(holdsAWritePermission(job)).toBe(false)
+  })
+
+  it('has the six steps, in the order of the push: check out the head, check out the base, write, commit, token, push', () => {
+    expect(job.steps).toHaveLength(6)
+    expect(job.steps.map((step: any) => step.id)).toEqual([
+      undefined,
+      undefined,
+      'pin',
+      'commit',
+      'app-token',
+      undefined,
+    ])
+  })
+
+  it('checks out the head of the pull request, and keeps no credential', () => {
+    expect(checkout).toEqual({
+      name: 'Checks-out repository',
+      uses: CHECKOUT,
+      with: {
+        ref: '${{ github.event.pull_request.head.sha }}',
+        'persist-credentials': false,
+      },
+    })
+    for (const { step } of stepsOf(pinQuorum).filter(({ step }) => step.uses === CHECKOUT)) {
+      expect(step.with['persist-credentials']).toBe(false)
+    }
+  })
+
+  it('checks out the base of the pull request after the head, into a path of its own, and keeps no credential', () => {
+    expect(base).toEqual({
+      name: 'Checks-out the base, whose scripts run',
+      uses: CHECKOUT,
+      with: {
+        ref: '${{ github.event.pull_request.base.sha }}',
+        path: '.pin-base',
+        'persist-credentials': false,
+      },
+    })
+    expect(job.steps.indexOf(base)).toBeGreaterThan(job.steps.indexOf(checkout))
+  })
+
+  it('writes the digests of the version the head\'s pin holds, which the base\'s read_pin reads, with the base\'s pin.sh and the job\'s token', () => {
+    expect(write.env).toEqual({ GH_TOKEN: '${{ github.token }}' })
+    expect(commandsOf(write)).toEqual([
+      'set -euo pipefail',
+      '. .pin-base/scripts/pin-lib.sh',
+      'read_pin quorum.pin',
+      '.pin-base/scripts/pin.sh write "$PIN_VERSION"',
+      'mv -f .pin-base/quorum.pin quorum.pin',
+      'echo "version=$PIN_VERSION" >> "$GITHUB_OUTPUT"',
+    ])
+    expect(existsSync(new URL('../scripts/pin-lib.sh', import.meta.url))).toBe(true)
+    expect(existsSync(new URL('../scripts/pin.sh', import.meta.url))).toBe(true)
+  })
+
+  it('runs no script of the pull request\'s head: each script it names is the base\'s, and no step is a local action', () => {
+    const named = stepsOf(pinQuorum).flatMap(({ step }) => step.run?.match(/[\w./-]*\bscripts\/[\w.-]+/g) ?? [])
+    expect(named).toEqual([
+      '.pin-base/scripts/pin-lib.sh',
+      '.pin-base/scripts/pin.sh',
+    ])
+    for (const { step } of stepsOf(pinQuorum)) {
+      expect(step.uses ?? '', 'a local action').not.toMatch(/^\.\.?(?:\/|$)/)
+    }
+    // the commit and the push run git alone, and every other command of the write step is one of the base's or a builtin
+    expect(commandsOf(commit).filter(command => !/^(?:set |if |fi$|exit |echo |git )/.test(command))).toEqual([])
+    expect(commandsOf(push)).toEqual([push.run])
+    expect(push.run).toMatch(/^git /)
+  })
+
+  it('commits quorum.pin alone, stops when it has nothing to write, and commits as github-actions[bot], with no hook of the checkout', () => {
+    expect(commit.env).toEqual({ PIN_VERSION: '${{ steps.pin.outputs.version }}' })
+    expect(commandsOf(commit)).toEqual([
+      'set -euo pipefail',
+      'git add -- quorum.pin',
+      'if git diff --cached --quiet; then',
+      'echo "Nothing to write: quorum.pin holds the digests of quorum ${PIN_VERSION}"',
+      'echo "changed=false" >> "$GITHUB_OUTPUT"',
+      'exit 0',
+      'fi',
+      'git config user.name "github-actions[bot]"',
+      'git config user.email "41898282+github-actions[bot]@users.noreply.github.com"',
+      'git -c core.hooksPath=/dev/null commit --message "chore: pin quorum ${PIN_VERSION}\'s binaries by their digests"',
+      'echo "changed=true" >> "$GITHUB_OUTPUT"',
+    ])
+  })
+
+  it('mints the token of the App once there is a commit to push, pinned, for the contents alone', () => {
+    expect(token.if).toBe(ON_CHANGE)
+    expect(token.uses).toBe('actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc')
+    expect(token.with).toEqual({
+      'client-id': '${{ secrets.APP_CLIENT_ID }}',
+      'private-key': '${{ secrets.APP_PRIVATE_KEY }}',
+      'permission-contents': 'write',
+    })
+    expect(Object.keys(token.with).filter(name => name.startsWith('permission-'))).toEqual(['permission-contents'])
+  })
+
+  it('pushes the commit to the head ref with the token, both taken from env, with no hook of the checkout, only when there is one', () => {
+    expect(push.if).toBe(ON_CHANGE)
+    expect(push.env).toEqual({
+      APP_TOKEN: '${{ steps.app-token.outputs.token }}',
+      HEAD_REF: '${{ github.event.pull_request.head.ref }}',
+    })
+    expect(push.run).toBe('git -c core.hooksPath=/dev/null push "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${HEAD_REF}"')
+  })
+
+  it('names the secrets of the App on the token step alone, and no expression inside a script', () => {
+    expect(mentionsOfSecrets(pinQuorum)).toEqual(['secrets.APP_CLIENT_ID', 'secrets.APP_PRIVATE_KEY'])
+    expect(mentionsOfSecrets(token)).toEqual(['secrets.APP_CLIENT_ID', 'secrets.APP_PRIVATE_KEY'])
+    for (const { step } of stepsOf(pinQuorum)) {
+      expect(step.run ?? '').not.toContain('${{')
+    }
+  })
+
+  it('pins each action by a commit, with its version', () => {
+    expectEveryUsesIsPinnedOrOwn(source, [])
+    expect(usesOfTheFile(source)).toEqual([
+      { value: CHECKOUT, comment: ' v7.0.1' },
+      { value: CHECKOUT, comment: ' v7.0.1' },
+      { value: 'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc', comment: ' v3.4.0' },
+    ])
+  })
+})

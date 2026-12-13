@@ -431,7 +431,7 @@ describe('pin.sh check', () => {
 describe('renovate.json', () => {
   const renovate = JSON.parse(readFileSync(new URL('../renovate.json', import.meta.url), 'utf8'))
 
-  it('reads the target, the version and the digest of each line of quorum.pin, as pin.sh writes it', () => {
+  it('reads the target and the version of each line of quorum.pin, as pin.sh writes it, and not its digest, which pin-quorum.yml writes', () => {
     const [manager, ...others] = renovate.customManagers
     expect(others).toEqual([])
     expect(manager.managerFilePatterns).toEqual(['/^quorum\\.pin$/'])
@@ -447,9 +447,15 @@ describe('renovate.json', () => {
       expect(lines).toEqual(TARGETS.map(target => ({
         target,
         currentValue: expect.stringMatching(/^\d+\.\d+\.\d+$/),
-        currentDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
       })))
     }
+  })
+
+  it('ignores the commits of github-actions[bot], the email pin-quorum.yml commits with, so that Renovate keeps rebasing its branch', () => {
+    const workflow = readFileSync(new URL('../.github/workflows/pin-quorum.yml', import.meta.url), 'utf8')
+    const [, email] = workflow.match(/git config user\.email "([^"]+)"/) ?? []
+    expect(email).toBe('41898282+github-actions[bot]@users.noreply.github.com')
+    expect(renovate.gitIgnoredAuthors).toEqual([email])
   })
 
   it('takes a bump of review.yml as fix: the rule for the caller\'s files comes after the chore rule of this repository\'s workflows', () => {

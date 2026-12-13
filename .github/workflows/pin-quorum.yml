@@ -1,0 +1,105 @@
+# Renovate moves the version of quorum.pin, one line per target, but cannot write the digests that go with it: its
+# datasource looks a release up by the version the pin holds, which carries no `v` unlike quorum's tags, so a lookup of a
+# digest fails and Renovate skips the dependency. renovate.json matches each digest without capturing it, and this job
+# writes them with scripts/pin.sh, which verifies the build attestation of each binary. It adds them to the pull request
+# in one commit, so that it passes the same checks as any other.
+#
+# The job pushes with a GitHub App token, not with the token of the workflow: a push with GITHUB_TOKEN starts no checks
+# of the pull request (or holds them until someone approves them), while the push of an App starts them like the one of
+# Renovate itself. Renovate keeps rebasing the branch: it ignores the commits of github-actions[bot]
+# (gitIgnoredAuthors in renovate.json), and the job runs again on the new commit, finds nothing to write and stops.
+name: Pin quorum
+
+on:
+  pull_request:
+    branches:
+    - main
+    paths:
+    - quorum.pin
+
+permissions: {}
+
+concurrency:
+  group: pin-quorum-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pin:
+    name: Write the digests of the pinned quorum release
+    # The branches of Renovate in this repository only: the pull request of a fork never reaches the write token.
+    if: github.event.pull_request.user.login == 'renovate[bot]' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'renovate/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read # for gh's verification of each binary
+    steps:
+    # The head is the pull request's branch: its quorum.pin is read and written, and none of its scripts runs, since this job
+    # mints the App's token and pushes with it. No credential is left in the git config: only the push gets one.
+    - name: Checks-out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        persist-credentials: false
+
+    # The scripts that run are the base's, in a path of their own. It comes after the head's checkout, which would remove it.
+    - name: Checks-out the base, whose scripts run
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.base.sha }}
+        path: .pin-base
+        persist-credentials: false
+
+    # The base's reader takes the version from the head's pin, and the base's pin.sh writes the digests beside its own scripts,
+    # in .pin-base: only the pin is moved into the head. No value of the pull request reaches a script but that version, which
+    # the reader matches against one pattern.
+    - name: Write the digests of the pinned version
+      id: pin
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        . .pin-base/scripts/pin-lib.sh
+        read_pin quorum.pin
+        .pin-base/scripts/pin.sh write "$PIN_VERSION"
+        mv -f .pin-base/quorum.pin quorum.pin
+        echo "version=$PIN_VERSION" >> "$GITHUB_OUTPUT"
+
+    # No hook of the checkout runs, at the commit or at the push.
+    - name: Commit the digests
+      id: commit
+      env:
+        PIN_VERSION: ${{ steps.pin.outputs.version }}
+      run: |
+        set -euo pipefail
+
+        # quorum.pin alone: nothing else the job left in the working tree is committed.
+        git add -- quorum.pin
+        if git diff --cached --quiet; then
+          echo "Nothing to write: quorum.pin holds the digests of quorum ${PIN_VERSION}"
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git -c core.hooksPath=/dev/null commit --message "chore: pin quorum ${PIN_VERSION}'s binaries by their digests"
+        echo "changed=true" >> "$GITHUB_OUTPUT"
+
+    # Minted once the commit exists, and only for what the push writes.
+    - name: Generate GitHub App token
+      id: app-token
+      if: steps.commit.outputs.changed == 'true'
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ secrets.APP_CLIENT_ID }}
+        private-key: ${{ secrets.APP_PRIVATE_KEY }}
+        permission-contents: write
+
+    - name: Push the commit to the branch
+      if: steps.commit.outputs.changed == 'true'
+      env:
+        APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      run: git -c core.hooksPath=/dev/null push "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${HEAD_REF}"
