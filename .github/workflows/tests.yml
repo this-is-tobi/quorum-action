@@ -1,12 +1,13 @@
 # The actions of this repository, run on the event of the pull request that changes them, against a fake provider and a
-# fake GitHub on 127.0.0.1 (tests/fake-provider.ts, tests/fake-github.ts): no model is called, and nothing is posted on GitHub.
+# fake GitHub on 127.0.0.1 (tests/fake-provider.ts, tests/fake-github.ts): no model is called, and the one thing posted on
+# GitHub is the self-test's summary comment, on the pull request itself, with that job's own token.
 #
 # Every `uses:` of one of this repository's own actions keeps the local form `./`, with `# zizmor: ignore[self-repository]` on
 # its line: `setup-tampered` edits the checked-out pin, which `$/` would not see; the review runs the head's actions from
 # `./.action-under-test`, a path `$/` cannot name; and the other lines follow them.
 #
-# `review`, `review-skips`, `post` and `post-refusals` run on a pull request of this repository alone: the review action skips
-# every other event and every fork, so that its outcome would be `skipped` and the post would have no result to post.
+# `review`, `review-skips`, `post`, `post-refusals` and `self-test` run on a pull request of this repository alone: the review
+# action skips every other event and every fork, so that its outcome would be `skipped` and the post would have no result to post.
 name: Tests
 
 on:
@@ -23,6 +24,7 @@ jobs:
   # setup on each runner: the pinned quorum, checked by its SHA-256, runs
   setup:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     permissions:
       contents: read
     strategy:
@@ -59,6 +61,7 @@ jobs:
   # setup with a digest that is wrong: it must refuse, and install nothing
   setup-tampered:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -90,6 +93,7 @@ jobs:
   # no attestation, and the job would be green all the same.
   setup-attested:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -123,6 +127,7 @@ jobs:
   review:
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -181,6 +186,7 @@ jobs:
   review-skips:
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -242,8 +248,8 @@ jobs:
     needs: review
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      actions: read
       contents: read
     steps:
     - name: Checks-out repository
@@ -308,6 +314,7 @@ jobs:
   post-refusals:
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -369,3 +376,56 @@ jobs:
         REPOSITORY: ${{ github.repository }}
         PULL_NUMBER: ${{ github.event.pull_request.number }}
       run: bun tests/expect-requests.ts "$RUNNER_TEMP/fake-github-closed.log" "GET /repos/$REPOSITORY/pulls/$PULL_NUMBER"
+
+  # the post action on this pull request itself, twice, with the job's own token: one summary comment of github-actions[bot], edited
+  # in place, and no review. The job holds no App and no secret, and `pull-requests: write` is the one write of this file; a
+  # fork's pull request skips it, so no code from outside the repository runs with that token. The first post of a later push
+  # finds the comment of the earlier one, so the pull request keeps one summary comment.
+  self-test:
+    needs: review
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: self-test-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+    - name: Check out the head, the actions under test
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        path: .action-under-test
+        persist-credentials: false
+
+    - name: Post the review on this pull request
+      uses: ./.action-under-test/post # zizmor: ignore[self-repository]
+      with:
+        result-id: ${{ needs.review.outputs.result-id }}
+        code-scanning: "false"
+
+    - name: Check the summary comment of the first post
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        PULL: ${{ github.event.pull_request.number }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+        RUNNER_TEMP: ${{ runner.temp }}
+      run: .action-under-test/tests/self-test.sh first
+
+    - name: Post the review again
+      uses: ./.action-under-test/post # zizmor: ignore[self-repository]
+      with:
+        result-id: ${{ needs.review.outputs.result-id }}
+        code-scanning: "false"
+
+    - name: Check that the second post edited the summary comment
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        PULL: ${{ github.event.pull_request.number }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+        RUNNER_TEMP: ${{ runner.temp }}
+      run: .action-under-test/tests/self-test.sh again

@@ -123,15 +123,16 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: scripts/pin.sh check
 
-  # The actions and the reusable workflow, run on this pull request's own event; `actions: read` is for the post action's
-  # download of the review's result
+  # The actions and the reusable workflow, run on this pull request's own event. A called workflow's token can be lowered and
+  # never raised, so this is the most any of its jobs holds: `contents: read` is for their checkouts, and `pull-requests:
+  # write` for the self-test's summary comment, the one job of tests.yml that holds it
   tests:
     needs:
     - expose-vars
     uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository]
     permissions:
-      actions: read
       contents: read
+      pull-requests: write
     with:
       bun-version: ${{ needs.expose-vars.outputs.BUN_VERSION }}
 

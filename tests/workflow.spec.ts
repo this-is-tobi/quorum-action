@@ -1,5 +1,5 @@
 /* eslint-disable no-template-curly-in-string -- these strings are GitHub expressions, as the workflow writes them, not template literals */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { describe, expect, it } from 'bun:test'
 import { isScalar, parse, parseDocument, visit } from 'yaml'
 
@@ -403,11 +403,11 @@ describe('the Action\'s own CI, ci.yml', () => {
     }
   })
 
-  it('grants each job what the job or the workflow it calls reads, and nothing is written', () => {
+  it('grants each job what the job or the workflow it calls needs, and writes nothing but the pull request\'s comments', () => {
     const reads: Record<string, Record<string, string> | undefined> = {
       'all-jobs-passed': undefined,
       'quorum-pin': { contents: 'read', attestations: 'read' },
-      tests: { actions: 'read', contents: 'read' },
+      tests: { contents: 'read', 'pull-requests': 'write' },
     }
     for (const [name, job] of Object.entries<any>(ci.jobs)) {
       expect(job.permissions, name).toEqual(name in reads
@@ -473,13 +473,19 @@ describe('the Action\'s own CI, ci.yml', () => {
 
 describe('the Action\'s own tests, tests.yml', () => {
   const { text, workflow: tests, document: source } = readWorkflow('tests.yml')
-  const own = ['./', './post', './.action-under-test/review']
+  const own = [
+    './',
+    './post',
+    './.action-under-test/review',
+    './.action-under-test/post',
+  ]
   const postSteps = stepsOf(tests).filter(({ step }) => step.uses === './post')
   const ownPullRequestJobs = [
     'review',
     'review-skips',
     'post',
     'post-refusals',
+    'self-test',
   ]
 
   it('is called, with the Bun version, and grants nothing at the top', () => {
@@ -488,7 +494,7 @@ describe('the Action\'s own tests, tests.yml', () => {
     expect(tests.permissions).toEqual({})
   })
 
-  it('has the jobs of Decision 19 but workflow-skip and the self-test, which are not its jobs yet', () => {
+  it('has the jobs of Decision 19, the self-test last, and no workflow-skip', () => {
     expect(Object.keys(tests.jobs)).toEqual([
       'setup',
       'setup-tampered',
@@ -497,15 +503,39 @@ describe('the Action\'s own tests, tests.yml', () => {
       'review-skips',
       'post',
       'post-refusals',
+      'self-test',
     ])
   })
 
-  it('writes nothing: no job holds a write permission, and pull-requests: write comes with the self-test', () => {
+  it('gives pull-requests: write to the self-test alone, which skips a fork, and no secret to any job', () => {
+    const { workflow: ci } = readWorkflow('ci.yml')
+    const union: Record<string, string> = {}
     for (const [name, job] of Object.entries<any>(tests.jobs)) {
-      expect(holdsAWritePermission(job), name).toBe(false)
       expect(job.permissions.contents, name).toBe('read')
+      expect(holdsAWritePermission(job), name).toBe(name === 'self-test')
+      expect(mentionsOfSecrets(job), name).toEqual([])
+      for (const [permission, access] of Object.entries<string>(job.permissions)) {
+        union[permission] = union[permission] === 'write'
+          ? 'write'
+          : access
+      }
     }
-    expect(tests.jobs.post.permissions).toEqual({ actions: 'read', contents: 'read' })
+    expect(tests.jobs['self-test'].permissions).toEqual({ contents: 'read', 'pull-requests': 'write' })
+    expect(tests.jobs.post.permissions).toEqual({ contents: 'read' })
+    expect(tests.jobs['self-test'].if).toContain('github.event.pull_request.head.repo.full_name == github.repository')
+    // ci.yml's tests job grants the union of these blocks, and hands the called workflow no secret
+    expect(union).toEqual({ contents: 'read', 'pull-requests': 'write' })
+    expect(ci.jobs.tests.permissions).toEqual(union)
+    expect(ci.jobs.tests.secrets).toBeUndefined()
+    expect(mentionsOfSecrets(ci)).toEqual([])
+  })
+
+  it('gives every job a timeout, 10 minutes, and the self-test its 15 (a stalled download holds a runner until the default 360)', () => {
+    for (const [name, job] of Object.entries<any>(tests.jobs)) {
+      expect(job['timeout-minutes'], name).toBe(name === 'self-test'
+        ? 15
+        : 10)
+    }
   })
 
   it('runs setup on the four runners, each with the target it installs', () => {
@@ -534,7 +564,7 @@ describe('the Action\'s own tests, tests.yml', () => {
     expect(readFileSync(new URL('../quorum.pin', import.meta.url), 'utf8')).not.toMatch(/ 0\.19\.0 /)
   })
 
-  it('runs the four jobs that need a pull request on a pull request of this repository alone', () => {
+  it('runs the five jobs that need a pull request on a pull request of this repository alone', () => {
     for (const name of ownPullRequestJobs) {
       expect(tests.jobs[name].if, name).toBe(`\${{ ${OWN_PULL_REQUEST} }}`)
     }
@@ -627,6 +657,38 @@ describe('the Action\'s own tests, tests.yml', () => {
     expect(JSON.stringify(job.steps)).toContain('--state closed')
   })
 
+  it('posts the review of the head twice on the pull request itself, with the job\'s own token, and checks each post after it', () => {
+    const job = tests.jobs['self-test']
+    const check = {
+      GH_TOKEN: '${{ github.token }}',
+      REPOSITORY: '${{ github.repository }}',
+      PULL: '${{ github.event.pull_request.number }}',
+      HEAD: '${{ github.event.pull_request.head.sha }}',
+      RUNNER_TEMP: '${{ runner.temp }}',
+    }
+    expect(job.needs).toBe('review')
+    expect(job['runs-on']).toBe('ubuntu-latest')
+    expect(job['timeout-minutes']).toBe(15)
+    expect(job.concurrency).toEqual({
+      group: 'self-test-${{ github.event.pull_request.number }}',
+      'cancel-in-progress': false,
+    })
+    expect(job.steps).toHaveLength(5)
+    const [checkout, first, checkFirst, second, checkSecond] = job.steps
+    expect(checkout.uses).toBe(CHECKOUT)
+    expect(checkout.with).toEqual({ ref: '${{ github.event.pull_request.head.sha }}', path: '.action-under-test', 'persist-credentials': false })
+    // The post action's other inputs keep their defaults: the job's token, github-actions[bot] and GitHub's API
+    for (const post of [first, second]) {
+      expect(post.uses).toBe('./.action-under-test/post')
+      expect(post.with).toEqual({ 'result-id': '${{ needs.review.outputs.result-id }}', 'code-scanning': 'false' })
+    }
+    expect(checkFirst).toMatchObject({ env: check, run: '.action-under-test/tests/self-test.sh first' })
+    expect(checkSecond).toMatchObject({ env: check, run: '.action-under-test/tests/self-test.sh again' })
+    const script = new URL('./self-test.sh', import.meta.url)
+    expect(existsSync(script)).toBe(true)
+    expect(statSync(script).mode & 0o111).not.toBe(0)
+  })
+
   it('names no secret and no expression inside a script', () => {
     expect(mentionsOfSecrets(tests)).toEqual([])
     for (const { job, step } of stepsOf(tests)) {
@@ -635,7 +697,7 @@ describe('the Action\'s own tests, tests.yml', () => {
     expect(text).not.toContain('secrets.')
   })
 
-  it('pins each action by a commit, and marks each local use, the three paths it runs', () => {
+  it('pins each action by a commit, and marks each local use, the four paths it runs', () => {
     expectEveryUsesIsPinnedOrOwn(source, own)
     for (const value of usesOfTheFile(source).map(({ value }) => value).filter(value => value.startsWith('./'))) {
       expect(own).toContain(value)
