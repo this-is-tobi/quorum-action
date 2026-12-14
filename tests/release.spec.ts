@@ -47,8 +47,11 @@ describe('the release', () => {
   })
 
   describe('.release-please-manifest.json', () => {
-    it('records the one root package at 0.0.0, a version no release was made at', () => {
-      expect(manifest).toEqual({ '.': '0.0.0' })
+    // release-please's pull request rewrites the version at each release, so the test holds the manifest's
+    // shape and not a version: 0.0.0 until the first release, then the last one released.
+    it('records the one root package, at the version of the last release', () => {
+      expect(Object.keys(manifest)).toEqual(['.'])
+      expect(manifest['.']).toMatch(/^\d+\.\d+\.\d+$/)
     })
   })
 
