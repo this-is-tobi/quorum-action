@@ -130,7 +130,7 @@ function quote(value: string): string {
   return `'${value.replaceAll('\'', '\'\\\'\'')}'`
 }
 
-function which(name: string): string {
+export function which(name: string): string {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     const candidate = join(dir, name)
     try {
