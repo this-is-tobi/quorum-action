@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/this-is-tobi/quorum-action/compare/v0.1.0...v0.1.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* run quorum 0.21.2 ([5ed005f](https://github.com/this-is-tobi/quorum-action/commit/5ed005f256795025b46b5143a58dbb1b84c8d889))
+
 ## 0.1.0 (2026-12-14)
 
 
